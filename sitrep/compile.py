@@ -251,15 +251,48 @@ def compile_sitrep(now=None):
         state = raw.get("_state") or {}
         if not isinstance(state, dict):
             state = {}
+        if state.get("acked_at"):
+            # acknowledged with a real command: retire, mission complete
+            raw["_state"]["consumed_at"] = now
+            _write_json(p, raw)
+            _move(p, "consumed")
+            continue
         shots_left = int(state.get("shots_left", clean["shots"]))
         ttl_cap = cfg["pinned_ttl_cap_hours"] if clean["priority"] == "pinned" \
             else clean["ttl_hours"]
         expired = now > clean["ts"] + min(clean["ttl_hours"], ttl_cap) * 3600
-        if shots_left <= 0 or expired:
+        if expired and clean["priority"] == "surface":
+            # the absolute tier died UNACKED: an incident record, never a
+            # quiet cleanup. Lifecycle commits first; any notification is a
+            # separate debug concern.
+            raw.setdefault("_state", {})["expired_at"] = now
+            _write_json(p, raw)
+            _move(p, "escalated")
+            log(f"escalation[expired-unacked] {p.name} (source {clean['source']})")
+            continue
+        elif shots_left <= 0 or expired:
             raw.setdefault("_state", {})["consumed_at"] = now
             _write_json(p, raw)
             _move(p, "consumed")
             continue
+        # runaway floor: an attention item delivered max_surface_deliveries
+        # debounced counts without ack is stuck, not urgent. Park it loudly.
+        max_del = int(cfg.get("max_surface_deliveries", 50))
+        if (clean["priority"] == "surface"
+                and int(state.get("delivered_count", 0)) >= max_del):
+            raw.setdefault("_state", {})["runaway_at"] = now
+            _write_json(p, raw)
+            _move(p, "escalated")
+            log(f"escalation[runaway-unacked] {p.name} (source {clean['source']})")
+            continue
+        # deadline flag: unacked past its deadline, recorded ONCE in state
+        if clean["priority"] == "surface" and not state.get("escalation_sent_at"):
+            ack_h = clean["ack_deadline_hours"] or float(cfg["ack_deadline_hours"])
+            if now > clean["ts"] + ack_h * 3600:
+                raw.setdefault("_state", {})["escalation_sent_at"] = now
+                _write_json(p, raw)
+                log(f"escalation[unacked-past-deadline] {p.name} "
+                    f"(source {clean['source']}, deadline {ack_h:g}h)")
         clean["_file"] = p.name
         clean["_shots_left"] = shots_left
         live.append(clean)
@@ -272,10 +305,14 @@ def compile_sitrep(now=None):
             excess = len(items) - cap
             victims = sorted([i for i in items if i["priority"] == "available"],
                              key=lambda i: i["ts"])[:excess]
+            if len(victims) < excess:
+                victims += sorted([i for i in items if i["priority"] == "surface"],
+                                  key=lambda i: i["ts"])[: excess - len(victims)]
             for v in victims:
-                _move(home() / "inbox" / v["_file"], "consumed")
+                dest = "escalated" if v["priority"] == "surface" else "consumed"
+                _move(home() / "inbox" / v["_file"], dest)
                 live = [l for l in live if l["_file"] != v["_file"]]
-                log(f"flood guard: consumed {v['_file']} from {src}")
+                log(f"flood guard: {dest} {v['_file']} from {src}")
 
     order = {"pinned": 0, "surface": 1, "available": 2}
     live.sort(key=lambda e: (order[e["priority"]], e["ts"]))
@@ -373,6 +410,91 @@ def read_brief():
         return ""
 
 
+@_locked
+def consume_tick():
+    """Called by the injector after a delivery. Attention (surface) and pinned
+    tiers never burn shots: surface retires ONLY on ack, pinned on TTL or a
+    producer update. Surface deliveries are counted, DEBOUNCED to one count
+    per window, so the runaway floor means distinct chances to acknowledge,
+    not turns survived. The FYI tier burns debounced shots."""
+    try:
+        meta = json.loads((home() / "SITREP.json").read_text())
+    except (OSError, ValueError):
+        return 0
+    debounce = float(load_config().get("shot_debounce_seconds", 900))
+    now = time.time()
+    burned = 0
+    for fname in meta.get("rendered", []):
+        p = home() / "inbox" / fname
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            prio = str(raw.get("priority", "surface"))
+            st = raw.setdefault("_state", {})
+            st["last_injected_at"] = now
+            if prio in ("pinned", "surface"):
+                if prio == "surface":
+                    if now - float(st.get("last_counted_at", 0)) >= debounce:
+                        st["delivered_count"] = int(st.get("delivered_count", 0)) + 1
+                        st["last_counted_at"] = now
+                _write_json(p, raw)
+                continue
+            if now - float(st.get("last_burn_at", 0)) >= debounce:
+                st["shots_left"] = int(st.get("shots_left", int(raw.get("shots", 2)))) - 1
+                st["last_burn_at"] = now
+                burned += 1
+            _write_json(p, raw)
+        except (OSError, ValueError) as e:
+            log(f"consume_tick {fname} failed: {e}")
+    compile_sitrep()
+    return burned
+
+
+@_locked
+def ack(handle):
+    """Acknowledge an attention item: the ONLY way the absolute tier retires
+    early, and the evidence that a real someone actually saw it. `handle` is
+    the rendered [id] (the filename stem) or the exact filename; substrings
+    are refused. Never automate this from the delivery path: an auto-ack is
+    a silent loss with paperwork."""
+    handle = str(handle).strip()
+    if not handle:
+        return False, "usage: ack <envelope id>"
+    matches = [p for p in _spool_files()
+               if handle == p.name or handle == p.stem]
+    if not matches:
+        return False, f"no live envelope with id {handle!r} (already retired?)"
+    p = matches[0]
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw.setdefault("_state", {})["acked_at"] = time.time()
+        _write_json(p, raw)
+        compile_sitrep()
+        log(f"acked {p.name}")
+        return True, f"acked {p.name}"
+    except (OSError, ValueError) as e:
+        return False, f"ack failed: {e}"
+
+
+def ensure_fresh():
+    """Injector calls this BEFORE reading: a producer that wrote straight
+    into inbox/ (bypassing submit) must still surface on the very next turn,
+    with no cron. One dir scan; recompiles only when an envelope is newer
+    than the last compile. Fail-open."""
+    try:
+        j = home() / "SITREP.json"
+        compiled_at = 0.0
+        if j.exists():
+            compiled_at = float(json.loads(j.read_text(encoding="utf-8"))
+                                .get("compiled_at", 0))
+        newest = max((p.stat().st_mtime for p in _spool_files()), default=0.0)
+        if newest > compiled_at:
+            compile_sitrep()
+    except (OSError, ValueError) as e:
+        log(f"ensure_fresh failed open: {e}")
+
+
 def monitor():
     cfg = load_config()
     print(f"SITREP @ {home()} (budget {cfg['max_tokens']} tok)")
@@ -397,7 +519,14 @@ def monitor():
 
 
 if __name__ == "__main__":
-    if "monitor" in sys.argv:
+    if "consume-tick" in sys.argv:
+        print(consume_tick())
+    elif "ack" in sys.argv:
+        i = sys.argv.index("ack")
+        okd, msg = ack(sys.argv[i + 1] if len(sys.argv) > i + 1 else "")
+        print(msg)
+        sys.exit(0 if okd else 1)
+    elif "monitor" in sys.argv:
         monitor()
     else:
         print(json.dumps(compile_sitrep(), ensure_ascii=False))
