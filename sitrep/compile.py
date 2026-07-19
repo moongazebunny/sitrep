@@ -222,6 +222,57 @@ def _est_tokens(text):
     return int(wide + (len(text) - wide) / 3.8)
 
 
+# ---------- escalation record ----------
+# The injection loop is the delivery guarantee; escalation is a DEBUG and
+# incident RECORD, never the mechanism. Compilation performs zero network
+# I/O: `log` mode writes a line, `notify` mode ALSO queues an event file to
+# outbox/ which the explicit `notify` command later hands to a transport
+# command of your choosing. `off` keeps only the lifecycle transitions.
+def record_escalation(kind, name, source, now):
+    mode = str(load_config().get("escalation_mode", "log")).lower()
+    if mode == "off":
+        return
+    log(f"escalation[{kind}] {name} (source {source})")
+    if mode == "notify":
+        try:
+            ob = home() / "outbox"
+            ob.mkdir(exist_ok=True)
+            _write_json(ob / f"{int(now)}-{kind}-{name}", {
+                "kind": kind, "envelope": name, "source": source,
+                "recorded_at": now})
+        except OSError as e:
+            log(f"escalation outbox write failed: {e}")
+
+
+def notify_outbox():
+    """DEBUG COMMAND: hand queued escalation events to `notify_command`
+    (sitrep.yaml), a shell command that receives the message as its last
+    argument (a webhook curl, a desktop notifier, anything). The only place
+    in this package that may touch the world; never called by the turn path."""
+    import subprocess
+    ob = home() / "outbox"
+    events = sorted(ob.glob("*.json")) if ob.is_dir() else []
+    if not events:
+        print("outbox empty")
+        return 0
+    cmd = str(load_config().get("notify_command", "")).strip()
+    if not cmd:
+        print("no notify_command configured; events stay queued")
+        return 1
+    sent = 0
+    for ev in events:
+        try:
+            d = json.loads(ev.read_text())
+            msg = f"[sitrep] {d['kind']}: {d['envelope']} (source {d['source']})"
+            if subprocess.run(cmd.split() + [msg], timeout=30).returncode == 0:
+                ev.unlink()
+                sent += 1
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log(f"notify {ev.name} failed: {e}")
+    print(f"sent {sent}/{len(events)}")
+    return 0
+
+
 # ---------- compile ----------
 @_locked
 def compile_sitrep(now=None):
@@ -268,7 +319,7 @@ def compile_sitrep(now=None):
             raw.setdefault("_state", {})["expired_at"] = now
             _write_json(p, raw)
             _move(p, "escalated")
-            log(f"escalation[expired-unacked] {p.name} (source {clean['source']})")
+            record_escalation("expired-unacked", p.name, clean["source"], now)
             continue
         elif shots_left <= 0 or expired:
             raw.setdefault("_state", {})["consumed_at"] = now
@@ -283,7 +334,7 @@ def compile_sitrep(now=None):
             raw.setdefault("_state", {})["runaway_at"] = now
             _write_json(p, raw)
             _move(p, "escalated")
-            log(f"escalation[runaway-unacked] {p.name} (source {clean['source']})")
+            record_escalation("runaway-unacked", p.name, clean["source"], now)
             continue
         # deadline flag: unacked past its deadline, recorded ONCE in state
         if clean["priority"] == "surface" and not state.get("escalation_sent_at"):
@@ -291,8 +342,8 @@ def compile_sitrep(now=None):
             if now > clean["ts"] + ack_h * 3600:
                 raw.setdefault("_state", {})["escalation_sent_at"] = now
                 _write_json(p, raw)
-                log(f"escalation[unacked-past-deadline] {p.name} "
-                    f"(source {clean['source']}, deadline {ack_h:g}h)")
+                record_escalation("unacked-past-deadline", p.name,
+                                  clean["source"], now)
         clean["_file"] = p.name
         clean["_shots_left"] = shots_left
         live.append(clean)
@@ -313,6 +364,8 @@ def compile_sitrep(now=None):
                 _move(home() / "inbox" / v["_file"], dest)
                 live = [l for l in live if l["_file"] != v["_file"]]
                 log(f"flood guard: {dest} {v['_file']} from {src}")
+                if dest == "escalated":
+                    record_escalation("attention-flood", v["_file"], src, now)
 
     order = {"pinned": 0, "surface": 1, "available": 2}
     live.sort(key=lambda e: (order[e["priority"]], e["ts"]))
@@ -526,6 +579,8 @@ if __name__ == "__main__":
         okd, msg = ack(sys.argv[i + 1] if len(sys.argv) > i + 1 else "")
         print(msg)
         sys.exit(0 if okd else 1)
+    elif "notify" in sys.argv:
+        sys.exit(notify_outbox())
     elif "monitor" in sys.argv:
         monitor()
     else:
