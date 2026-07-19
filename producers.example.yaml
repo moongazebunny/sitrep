@@ -1,0 +1,15 @@
+# Who may file, which templates they may use, where their evidence lives.
+# evidence_root must be NARROW: only where this producer writes its own
+# evidence, never a directory untrusted parties can write, never home-wide.
+# A producer with a key MUST sign every envelope (HMAC-SHA256, see sign.py);
+# generate one with: python -c "import secrets; print(secrets.token_hex(32))"
+# and store it 0600. Keyless producers are accepted unchecked (opt-in).
+night-job:
+  templates: [cycle_report]
+  evidence_root: ./sitrep-data/evidence/night-job
+  max_pending: 6
+  secret_file: ./sitrep-data/keys/night-job.key
+watcher:
+  templates: [knowledge_drop]
+  evidence_root: ./sitrep-data/evidence/watcher
+  max_pending: 3

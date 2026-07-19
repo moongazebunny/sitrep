@@ -1,0 +1,10 @@
+# sitrep config. Every key is optional; these are the defaults.
+max_tokens: 700                # hard budget for the whole briefing
+max_body_chars: 500            # per-envelope free-text cap
+pinned_ttl_cap_hours: 168
+shot_debounce_seconds: 900     # one burn/count per window, not per turn
+ack_deadline_hours: 1          # unacked attention item gets a state flag
+max_surface_render: 4          # attention items shown at once; rest stay live
+max_surface_deliveries: 50     # debounced counts before runaway parking
+escalation_mode: log           # log | notify | off
+# notify_command: notify-send  # notify mode: shell command, message as last arg
