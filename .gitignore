@@ -2,6 +2,4 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
-reverie.yaml
-*.decisions.jsonl
-.reverie-automata/
+demo-data/
