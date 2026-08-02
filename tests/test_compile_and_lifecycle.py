@@ -125,3 +125,40 @@ def test_ensure_fresh_surfaces_a_raw_drop(box):
 def test_empty_box_is_an_empty_briefing(box):
     compile_sitrep()
     assert read_brief() == ""
+
+
+def test_broken_template_never_raises_and_quarantines(box):
+    """[SIT-5] fail-open. This runs inside the agent request path, so a
+    template the operator broke must cost the turn its briefing, never the
+    turn itself. An unrenderable item is also moved out, because one that
+    stays in place would fail silently on every future compile."""
+    home, ev = box
+    (home / "templates" / "cycle_report.md").write_text("{no_such_field}\n")
+    _drop(home, ev, "broken.json")
+    compile_sitrep()                        # must not raise
+    assert read_brief() == ""
+    assert (home / "rejected" / "broken.json").exists()
+    assert not (home / "inbox" / "broken.json").exists()
+
+
+def test_compile_leaves_no_tmp_litter(box):
+    """Every state write goes through tmp+os.replace. A crash mid-write must
+    not be able to hand the injector half a file, and the successful path
+    must not leave the scratch names behind for the next glob to read."""
+    home, ev = box
+    _drop(home, ev, "a.json")
+    compile_sitrep()
+    consume_tick()
+    ack("a")
+    assert list(home.rglob("*.tmp")) == []
+
+
+def test_ack_on_nothing_fails_clean(box):
+    """An ack for an id that is not live is a normal answer, not an
+    exception: the operator types these by hand, and the id may have
+    retired between the briefing and the command."""
+    home, ev = box
+    ok, msg = ack("never-existed")
+    assert ok is False and "no live envelope" in msg
+    assert not (home / "consumed").exists()
+    assert ack("")[0] is False
