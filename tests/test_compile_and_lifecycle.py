@@ -162,3 +162,27 @@ def test_ack_on_nothing_fails_clean(box):
     assert ok is False and "no live envelope" in msg
     assert not (home / "consumed").exists()
     assert ack("")[0] is False
+
+
+def test_ack_reports_failure_when_the_state_write_does_not_commit(box, monkeypatch):
+    home, ev = box
+    _drop(home, ev, "a.json")
+    compile_sitrep()
+
+    monkeypatch.setattr("sitrep.compile._write_json", lambda *_: False)
+    ok, msg = ack("a")
+
+    assert ok is False and "state write failed" in msg
+    raw = json.loads((home / "inbox" / "a.json").read_text())
+    assert not (raw.get("_state") or {}).get("acked_at")
+
+
+def test_expiry_does_not_move_before_the_state_write_commits(box, monkeypatch):
+    home, ev = box
+    _drop(home, ev, "x.json", ts=time.time() - 90000, ttl_hours=24)
+
+    monkeypatch.setattr("sitrep.compile._write_json", lambda *_: False)
+    compile_sitrep()
+
+    assert (home / "inbox" / "x.json").exists()
+    assert not (home / "escalated" / "x.json").exists()
